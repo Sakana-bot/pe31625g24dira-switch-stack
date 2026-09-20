@@ -109,6 +109,7 @@ SESSION_COOKIE = "pe31625g24dira_http_session"
 FM10000_EPL_BASE = 0x0E0000
 FM10000_EPL_STRIDE = 0x400
 FM10000_PORT_STRIDE = 0x80
+FM10000_EPL_CFG_B = 0x305
 FM10000_RX_STATS_BASE = 0xE00000
 FM10000_RX_STATS_BANK_STRIDE = 0x1000
 FM10000_TX_STATS_BASE = 0xE80000
@@ -1560,6 +1561,55 @@ def topology_live_commands(old_parsed, new_parsed, new_ports):
                 )
     commands.extend(port_admin_commands(new_parsed, new_ports))
     return commands
+
+
+def expected_epl_cfg_b(group):
+    """Return the QPL allocation and PCS selectors expected after an SDK transition."""
+    if group["layout"] == "bonded":
+        pcs = 7 if group["speed"] == 40000 else 8
+        return 5, (pcs, 0, 0, 0)
+    return 1, (6, 6, 6, 6)
+
+
+def read_epl_cfg_b(config, epls):
+    epls = sorted(set(int(epl) for epl in epls))
+    if not epls:
+        return {}
+    offsets = {
+        epl: (FM10000_EPL_BASE + FM10000_EPL_STRIDE * epl + FM10000_EPL_CFG_B) * 4
+        for epl in epls
+    }
+    required = max(offsets.values()) + 4
+    page = getattr(mmap, "PAGESIZE", 4096)
+    length = ((required + page - 1) // page) * page
+    fd = os.open(config.get("uio_device", "/dev/uio0"), os.O_RDWR)
+    mapped = None
+    try:
+        mapped = mmap.mmap(fd, length, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=0)
+        return {
+            epl: struct.unpack("<I", mapped[offset : offset + 4])[0]
+            for epl, offset in offsets.items()
+        }
+    finally:
+        if mapped is not None:
+            mapped.close()
+        os.close(fd)
+
+
+def verify_topology_registers(config, groups):
+    groups = list(groups)
+    values = read_epl_cfg_b(config, [group["epl"] for group in groups])
+    for group in groups:
+        value = values[group["epl"]]
+        actual_qpl = (value >> 16) & 0x7
+        actual_pcs = tuple((value >> (lane * 4)) & 0xF for lane in range(4))
+        expected_qpl, expected_pcs = expected_epl_cfg_b(group)
+        if (actual_qpl, actual_pcs) != (expected_qpl, expected_pcs):
+            raise RuntimeError(
+                "EPL{} topology readback mismatch: QplMode={} PCS={}; expected QplMode={} PCS={}".format(
+                    group["epl"], actual_qpl, actual_pcs, expected_qpl, expected_pcs
+                )
+            )
 
 
 def configuration_export_payload(config):
@@ -3799,6 +3849,7 @@ def apply_worker(state, job_id, requested, total, warning):
             ok, message, log = wait_for_switch(started)
             if not ok:
                 raise RuntimeError(message + "\n" + log[-1200:])
+            verify_topology_registers(state.config, parsed["groups"])
             verify_vlan_readback(state.config, parsed, prepared["vlans"])
         state.update_job(
             job_id,
@@ -4106,6 +4157,10 @@ def run_live_configuration(
     errors = meaningful_sdk_errors(output)
     if errors:
         raise RuntimeError("; ".join(errors[-6:]))
+    if include_topology:
+        verify_topology_registers(
+            config, changed_topology_groups(old_parsed, new_parsed)
+        )
     verify_vlan_readback(config, new_parsed, new_vlans)
     return output
 

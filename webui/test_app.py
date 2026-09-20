@@ -388,6 +388,35 @@ class TopologyTests(unittest.TestCase):
             ["split"] * 3 + ["bonded"] * 3,
         )
 
+    def test_topology_register_expectations_match_sdk_modes(self):
+        _, split = self.render(
+            lambda group: {"layout": "split", "speeds": [25000] * 4}
+        )
+        self.assertEqual(
+            APP.expected_epl_cfg_b(split["groups"][0]), (1, (6, 6, 6, 6))
+        )
+        for speed, pcs in ((40000, 7), (100000, 8)):
+            _, bonded = self.render(
+                lambda group, speed=speed: {"layout": "bonded", "speed": speed}
+            )
+            self.assertEqual(
+                APP.expected_epl_cfg_b(bonded["groups"][0]),
+                (5, (pcs, 0, 0, 0)),
+            )
+
+    def test_topology_register_verification_accepts_and_rejects_values(self):
+        _, parsed = self.render(lambda group: {"layout": "bonded", "speed": 100000})
+        group = parsed["groups"][-1]
+        with mock.patch.object(
+            APP, "read_epl_cfg_b", return_value={7: (5 << 16) | 8}
+        ):
+            APP.verify_topology_registers({}, [group])
+        with mock.patch.object(
+            APP, "read_epl_cfg_b", return_value={7: (1 << 16) | 0x6666}
+        ):
+            with self.assertRaisesRegex(RuntimeError, "EPL7 topology readback mismatch"):
+                APP.verify_topology_registers({}, [group])
+
     def test_runtime_sync_uses_restored_platform_topology(self):
         with tempfile.TemporaryDirectory() as directory:
             platform = os.path.join(directory, "platform.cfg")
@@ -568,7 +597,7 @@ drop_tagged              off               on                on                o
     def test_topology_apply_reads_back_reconciled_vlan_without_second_restart(self):
         state = mock.Mock()
         state.config = {}
-        parsed = {"external_count": 6}
+        parsed = {"external_count": 6, "groups": []}
         normalized = {"version": 3, "vlans": [{"id": 1}]}
         prepared = {
             "old_parsed": {},
@@ -585,6 +614,7 @@ drop_tagged              off               on                on                o
             mock.patch.object(APP, "uses_fixed_logical_model", return_value=False),
             mock.patch.object(APP, "run_systemctl", return_value=0) as restart,
             mock.patch.object(APP, "wait_for_switch", return_value=(True, "ok", "")),
+            mock.patch.object(APP, "verify_topology_registers"),
             mock.patch.object(APP, "verify_vlan_readback") as verify,
             mock.patch.object(APP, "platform_payload", return_value={}),
         ):
